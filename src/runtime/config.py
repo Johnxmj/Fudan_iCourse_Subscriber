@@ -43,7 +43,7 @@ MODEL_PROVIDERS: list[dict] = [
         "base_url_env": "DEEPSEEK_BASE_URL",
         "default_base_url": "https://api.deepseek.com/v1",
         "models": [
-            "DeepSeek-V4.1-Flash-1214"
+            "DeepSeek-V4.1-Flash-1017"
         ],
     },
     # {
