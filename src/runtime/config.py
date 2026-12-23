@@ -172,6 +172,12 @@ USE_OFFICIAL_TRANSCRIPT = (
     in ("1", "true", "yes")
 )
 
+# LLM Markdown 摘要单次最大输出 token 数与截断自动续写最大轮数
+SUMMARY_MAX_TOKENS = int(os.environ.get("SUMMARY_MAX_TOKENS", "16384"))
+SUMMARY_MAX_CONTINUATIONS = int(
+    os.environ.get("SUMMARY_MAX_CONTINUATIONS", "3")
+)
+
 # 监控的课程 ID 列表
 COURSE_IDS = [
     c.strip()

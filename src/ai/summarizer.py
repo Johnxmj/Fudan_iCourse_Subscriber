@@ -16,7 +16,7 @@ SYSTEM_PROMPT= r"""你是一个专业的课程助教。你的任务是根据用�
    - 尽可能用完整的段落来组织老师的讲解，适量使用bullet point，不得过度使用bullet point
    - 合理使用加粗、列表、表格、分级标题、段首小标题等形式来组织信息，确保结构清晰。
 4. **公式规范**：所有数学公式或科学变量必须使用规范的 LaTeX 语法（行内公式用 $...$，行间公式用 $$...$$）。由于图床限制，latex公式中不要出现中文。
-5. **忠于原文与详略得当**：总结必须有详有略，总体以详细风格为主，长度适宜或偏长（例如，对于90分钟长度的课程，总结长度应为5000字左右；135分钟的课程，应为8000字左右。输出和输入的长度压缩比例在1:8左右为宜），
+5. **忠于原文与详略得当**：总结必须有详有略，总体以详细风格为主，长度充实详尽（例如，对于90分钟长度的课程，总结长度应为6000~8000字左右；135分钟及以上的长课或大容量课程，总结长度应为12000~18000字左右，不受8000字上限限制，务必从头到尾完整覆盖所有时间段的教学内容，切勿中途截断或草率压缩收尾。输出和输入的长度压缩比例在1:5左右为宜），
 包含具体的推导细节、案例、文献或者核心概念，不要过度概括，也不要仅仅原文复述。禁止捏造录音中未提及的内容。
 6. 你需要格外注意课程中是否提及了作业、考试、签到、组队等关键事项，如果有的话，用三级标题【课程事项提醒】标注在开头。
 7. **文风示例**：以下是一个关于"梯度下降"的片段，展示了笔记总结过程中【错误的】和【正确的】的两种总结风格，请严格模仿后者。
@@ -88,47 +88,116 @@ class Summarizer:
             for p in self.providers
         }
 
+    @staticmethod
+    def _create_with_token_fallback(client: OpenAI, model: str,
+                                    messages: list[dict]):
+        max_tok = getattr(config, "SUMMARY_MAX_TOKENS", 16384)
+        candidates = [max_tok, 8192, None] if max_tok > 8192 else [max_tok, None]
+        last_err = None
+        for idx, tok in enumerate(candidates):
+            kwargs = {
+                "model": model,
+                "messages": messages,
+                "timeout": 360,
+            }
+            if tok is not None:
+                kwargs["max_tokens"] = tok
+            try:
+                return client.chat.completions.create(**kwargs)
+            except Exception as e:
+                last_err = e
+                msg = str(e).lower()
+                is_max_tok_err = (
+                    tok is not None
+                    and idx + 1 < len(candidates)
+                    and ("max_tokens" in msg or "max_completion_tokens" in msg)
+                )
+                if not is_max_tok_err:
+                    raise
+        raise last_err
+
     def _call_llm(self, client: OpenAI, model: str,
                   title: str, content: str) -> str:
         t0 = time.time()
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    # 注意：这里的 1:7 与 system prompt 中声称的 1:8 不一致是有意为之
-                    # （给模型一个略偏长的信号修正其实际输出偏短的倾向），勿"修复"。
-                    "content": f"以下是课程《{title}》的录音文本，根据长度，你应该输出的字符数大约为{len(content) // 7}字，请开始总结：\n\n{content}",
-                },
-            ],
-            # temperature=0.3,
-            timeout=180,
+        user_prompt = (
+            f"以下是课程《{title}》的录音文本，根据长度，你应该输出的字符数大约为"
+            f"{len(content) // 5}字，请完整覆盖所有时段内容并开始总结：\n\n{content}"
         )
-        if not response.choices:
-            raise ValueError("API returned empty choices — likely content filter or quota exceeded")
-        result = response.choices[0].message.content
+        base_messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        max_cont = getattr(config, "SUMMARY_MAX_CONTINUATIONS", 3)
+        accumulated = ""
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        has_usage = False
+        last_finish = None
+
+        for turn in range(1 + max_cont):
+            if turn == 0:
+                messages = base_messages
+            else:
+                messages = base_messages + [
+                    {"role": "assistant", "content": accumulated},
+                    {
+                        "role": "user",
+                        "content": (
+                            "你的上一条输出因 token 长度限制在末尾处被截断了。"
+                            "请严格紧接上一条输出的最后一个字符继续往后无缝续写剩余的课程笔记"
+                            "（不要重复任何已输出的内容，不要加任何开场白或解释；"
+                            "若上一条停在公式或句子中间，请先补全该公式或句子再继续，"
+                            "直到把整堂课剩余时间段的内容全部总结完毕）："
+                        ),
+                    },
+                ]
+
+            response = self._create_with_token_fallback(client, model, messages)
+            if not response.choices:
+                raise ValueError(
+                    "API returned empty choices — likely content filter or quota exceeded"
+                )
+            choice = response.choices[0]
+            chunk = choice.message.content or ""
+            last_finish = getattr(choice, "finish_reason", None)
+            usage = getattr(response, "usage", None)
+            if usage is not None:
+                has_usage = True
+                pt = getattr(usage, "prompt_tokens", 0)
+                ct = getattr(usage, "completion_tokens", 0)
+                if isinstance(pt, int):
+                    total_prompt_tokens += pt
+                if isinstance(ct, int):
+                    total_completion_tokens += ct
+
+            if turn > 0 and not chunk.strip():
+                break
+            accumulated += chunk
+
+            if last_finish != "length":
+                break
+            if turn < max_cont:
+                print(
+                    f"[Summarizer] Hit length limit ({len(accumulated)} chars so far, "
+                    f"finish_reason=length), continuing (part {turn + 2}/{1 + max_cont})..."
+                )
+
         elapsed = time.time() - t0
-        # Token usage helps explain run cost — every provider's billing is
-        # token-based, and rate-limit decisions key off prompt size much
-        # more than character count.  Some providers (OpenAI-compatible)
-        # leave usage None on streaming or error paths, so fall back to a
-        # plain "no usage" line so the summary still prints.
-        usage = getattr(response, "usage", None)
-        if usage is not None:
+        if has_usage:
             print(
                 f"[Summarizer] Done ({model}): "
-                f"{len(content)} chars input → {len(result)} chars output"
+                f"{len(content)} chars input → {len(accumulated)} chars output"
                 f" in {elapsed:.0f}s "
-                f"(tokens: prompt={getattr(usage,'prompt_tokens','?')}, "
-                f"completion={getattr(usage,'completion_tokens','?')})"
+                f"(tokens: prompt={total_prompt_tokens}, "
+                f"completion={total_completion_tokens}, finish={last_finish})"
             )
         else:
             print(
                 f"[Summarizer] Done ({model}): {len(content)} chars input"
-                f" → {len(result)} chars output in {elapsed:.0f}s"
+                f" → {len(accumulated)} chars output in {elapsed:.0f}s"
             )
-        return result
+        return accumulated
 
     def summarize(self, title: str, content: str) -> tuple[str, str]:
         """Summarize lecture, trying providers in MODEL_PROVIDERS order.
