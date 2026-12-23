@@ -91,8 +91,10 @@ class Summarizer:
     @staticmethod
     def _create_with_token_fallback(client: OpenAI, model: str,
                                     messages: list[dict]):
-        max_tok = getattr(config, "SUMMARY_MAX_TOKENS", 16384)
-        candidates = [max_tok, 8192, None] if max_tok > 8192 else [max_tok, None]
+        max_tok = getattr(config, "SUMMARY_MAX_TOKENS", 65536)
+        candidates = [max_tok] + [
+            t for t in (32768, 16384, 8192) if t < max_tok
+        ] + [None]
         last_err = None
         for idx, tok in enumerate(candidates):
             kwargs = {
