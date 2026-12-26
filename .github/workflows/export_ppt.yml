@@ -1,0 +1,101 @@
+name: Export Lecture PPT
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: "Course title keyword (e.g. 思想道德与法治)"
+        required: false
+        default: ""
+        type: string
+      teacher:
+        description: "Teacher name keyword (e.g. 李凌)"
+        required: false
+        default: ""
+        type: string
+      course_id:
+        description: "Explicit course ID (optional if title/teacher provided)"
+        required: false
+        default: ""
+        type: string
+      sub_id:
+        description: "Specific lecture sub_id (leave empty for last lecture with PPT)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  export-ppt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Python packages
+        id: cache-pip
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.pythonLocation }}/lib/python*/site-packages
+          key: pip-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Python dependencies
+        if: steps.cache-pip.outputs.cache-hit != 'true'
+        run: pip install -r requirements.txt
+
+      - name: Fetch catalog database from data branch
+        run: |
+          mkdir -p data
+          git fetch origin data --depth=1 2>/dev/null || exit 0
+          if git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
+            mkdir -p data/sharded/shards
+            git show origin/data:data/icourse-index.enc > data/sharded/icourse-index.enc
+            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
+            for path in $shard_paths; do
+              base=$(basename "$path")
+              git show "origin/data:$path" > "data/sharded/shards/$base"
+            done
+          fi
+
+      - name: Decode catalog database
+        if: hashFiles('data/sharded/icourse-index.enc') != ''
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          python scripts/db_shard.py reassemble data/sharded data/icourse.db || rm -f data/icourse.db
+
+      - name: Fetch and export PPT slides
+        env:
+          StuId: ${{ secrets.STUID }}
+          UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_TEACHER: ${{ inputs.teacher }}
+          INPUT_COURSE_ID: ${{ inputs.course_id }}
+          INPUT_SUB_ID: ${{ inputs.sub_id }}
+        run: |
+          python -u scripts/export_ppt.py \
+            --title "$INPUT_TITLE" \
+            --teacher "$INPUT_TEACHER" \
+            --course-id "$INPUT_COURSE_ID" \
+            --sub-id "$INPUT_SUB_ID" \
+            --out-dir ppt_export
+
+      - name: Upload PPT PDF and slides artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: icourse-lecture-ppt
+          path: ppt_export/
+          retention-days: 14
